@@ -1,0 +1,139 @@
+目标 O2：深入理解 OS kernel 存储器与虚拟存储管理的原理与实现
+课程：2026 fall · 数据科学2401 · 操作系统　｜　对应目标：O2
+写法：仍是先立骨架再填内容——地址怎么翻译、这块地址归谁、缺页时给什么、不够用时拿谁开刀
+四个问题里，前两个是"描述"，后两个是"动作"。用一个判断就能把四层分开：页表是翻译表，VMA 是产权证，缺页处理是补货，回收是清仓。
+1　先立骨架：内存管理只回答四个问题
+表1　虚拟存储的四层骨架
+问题	内核里的主角	代表代码
+虚拟地址怎么变成物理地址	页表 + TLB	arch/x86/mm/、mm/memory.c
+这块地址归谁、能干什么	mm_struct + VMA	mm/mmap.c、mm/mprotect.c
+缺页时给什么	缺页处理的三条路径	mm/memory.c、mm/filemap.c
+内存不够时拿谁开刀	LRU + 回收器 + swap + OOM	mm/vmscan.c、mm/swapfile.c
+有一点要先定下来：页表可以随时根据 VMA 重建，VMA 却不可能根据页表反推。所以 VMA 是权威，页表只是它在硬件上的投影。
+2　地址怎么翻译
+2.1　四级走表，一次访存拆成四步
+x86-64 的 48 位虚拟地址被切成 9 + 9 + 9 + 9 + 12：
+表2　四级页表的切分
+级别	取虚拟地址的位	表里一项	一项覆盖多大
+PGD	[47:39]	8 字节	512 GB
+PUD	[38:30]	8 字节	1 GB
+PMD	[29:21]	8 字节	2 MB
+PTE	[20:12]	8 字节	4 KB
+页内偏移	[11:0]	—	—
+每级表都是一个 4 KB 页，装 512 个 8 字节项。所以一次缺 TLB 的访存，硬件要连读 4 个页表页才能拿到物理地址——这就是 TLB 存在的全部理由。
+/* 硬件做的四步，用 C 写出来是这个样子 */
+static pte_t *walk(pgd_t *pgd, unsigned long va)
+{
+    p4d_t *p4d = p4d_offset(pgd, va);
+    pud_t *pud = pud_offset(p4d, va);
+    pmd_t *pmd = pmd_offset(pud, va);
+    if (pmd_none(*pmd) || pmd_leaf(*pmd))        /* 空表或 2MB 大页 */
+        return NULL;
+    return pte_offset_map(pmd, va);
+}
+两级"提前终止"的机制很关键：PMD 项若置位 PS，就表示这一项直接指向一个 2 MB 大页，不再往下走；PUD 置 PS 则是 1 GB 大页。大页省下的不是拷贝时间，而是三跳访存。
+2.2　一个页表项里塞了什么
+表3　x86-64 页表项的常见位
+位	名字	含义
+0	P	存在位。为 0 时其余位被解释成软件自有信息（swap 条目、迁移条目）
+1	RW	1 可写，0 只读。写只读页触发保护异常，这是 COW 的入口
+2	US	1 用户态可访问。内核页这一位为 0
+5 / 6	A / D	访问位、脏位。回收器靠 A 判断最近用过没有
+51:12	PFN	物理页帧号
+63	NX	不可执行，W^X 隔离靠它
+P=0 时那 52 位不是浪费，而是被复用成一张小纸条：低位标明这是 swap 条目还是迁移条目，剩余位存 swap 设备号与页偏移。一个 64 位表项同时承担"指针"和"标签"两种角色，这是整个虚拟存储里最精巧的地方。
+2.3　TLB、PCID 与"改页表为什么要刷"
+TLB 是页表项的缓存，一级几十项、二级上千项。问题在于进程切换要换页表（写 CR3），如果每次都全刷 TLB，切换成本会高得离谱。x86 的解法是 PCID：CR3 低 12 位放一个地址空间标签（最多 4096 个），TLB 项带上标签，切换时不必刷，只是旧标签的项渐渐被淘汰。
+所以刷新有三种粒度：改一条映射用 invlpg 刷单条；换地址空间写 CR3，有 PCID 就不必全刷；只有内核改了自己的全局映射，才需要 flush_tlb_all。
+2.4　页表本身也是要管理的对象
+一个进程的页表是稀疏的：只有真正映射过的区域才有多级表页。粗略量级是"每映射 1 GB 连续内存，页表约 2 MB"（512 个 PTE 页加一个 PMD 页），占实际内存的 0.2% 左右。这也是为什么 VmRSS 之外还要看 VmPTE：进程一多，页表本身就成了可观的开销。
+3　这块地址归谁：VMA
+3.1　地址空间是一串"段"，不是一张表
+mm_struct 里存的不是"每个地址的权限"，而是若干条 VMA（vm_area_struct）：每一段连续的虚拟地址，加一套统一权限，加一个来源。
+struct vm_area_struct {
+    unsigned long vm_start, vm_end;      /* 左闭右开 */
+    pgprot_t      vm_page_prot;          /* 据此生成 PTE 的权限位 */
+    unsigned long vm_flags;              /* VM_READ / VM_WRITE / VM_EXEC / VM_SHARED */
+    struct file  *vm_file;               /* 文件映射的来源，匿名映射为 NULL */
+    unsigned long vm_pgoff;              /* 在文件里的起始页偏移 */
+    const struct vm_operations_struct *vm_ops;
+    struct anon_vma *anon_vma;           /* 反查：谁映射了这个匿名页 */
+    struct mm_struct *vm_mm;
+};
+Linux 6.1 把 VMA 的红黑树换成了 maple tree（mm->mm_mt），查找从"树上比较 + 链表遍历"变成一次区间查询；但语义没变：给一个地址，找到包含它的那一段。
+3.2　权限的真正来源是 VMA
+这是最容易被误解的一点：PTE 里的 RW、US、NX 不是独立决定的，而是从 vm_flags 翻译过来的。mprotect() 改的是 VMA，然后逐个改已有 PTE（change_protection）；新映射建立时，vm_page_prot 就是生成 PTE 的模板。所以 mmap(PROT_READ) 出来的段，在 /proc/self/maps 里显示 r--p，对应的 PTE 也是只读。
+页表是执行者，VMA 是立法者。一条映射再怎么改 PTE，只要 VMA 说不可写，下一次缺页就会把权限改回去。
+3.3　三种映射，用途完全不同
+/* 1. 匿名私有：堆、栈、malloc 的大块，没有文件后端 */
+void *a = mmap(NULL, n, PROT_READ | PROT_WRITE,
+               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+/* 2. 文件私有：代码段、共享库的私有映射；写时 COW，改动不落盘 */
+void *b = mmap(NULL, n, PROT_READ | PROT_WRITE,
+               MAP_PRIVATE, fd, 0);
+
+/* 3. 文件共享：多进程共享同一批 page cache 页，写会落盘 */
+void *c = mmap(NULL, n, PROT_READ | PROT_WRITE,
+               MAP_SHARED, fd, 0);
+三者的差别全部落在"缺页时从哪取页"和"写完了算谁的"上：
+表4　三种映射的差别
+映射	缺页时页从哪来	写之后
+ANONYMOUS | PRIVATE	新分配一个清零页	自己独占
+PRIVATE + 文件	从 page cache 取，只读共享	触发 COW，改成私有页，不落盘
+SHARED + 文件	从 page cache 取，共享	直接改 page cache，回写落盘
+共享库能省内存，靠的就是第三条：几十个进程映射同一个 libc.so，物理上只有一份代码页，各自的 Pss 平摊。而 MAP_PRIVATE 的文件映射一旦被写，就会分裂成私有副本——这正是 fork 之后各进程互不影响的机制。
+4　缺页：翻译失败之后
+4.1　缺页不是错误，是常规路径
+页表项 P=0 时 CPU 抛 #PF，错误码告诉内核三件事：访问是读还是写、来自用户态还是内核态、是"页不存在"还是"权限不符"。据此分出三类：
+表5　三类缺页
+类别	触发条件	代价	典型路径
+次缺页（minor）	页已在内存（page cache、COW 源页、swap cache），只缺映射	微秒级	do_anonymous_page、do_wp_page
+主缺页（major）	页不在内存，要读盘或读 swap	毫秒级	do_fault → filemap_fault
+非法访问	地址不在任何 VMA 里，或权限不符	直接 SIGSEGV	bad_area
+/proc/<pid>/stat 的第 10、12 个字段就是这两类缺页的累计数（minflt、majflt）。
+4.2　三条主流路径
+/* mm/memory.c：handle_pte_fault 的分流，去掉锁和锁页细节 */
+static vm_fault_t handle_pte_fault(struct vm_fault *vmf)
+{
+    if (!vmf->pte)                       /* 页表项还不存在 */
+        return do_fault(vmf);            /* 文件页：去 page cache 找，或读盘 */
+    if (!pte_present(vmf->orig_pte))
+        return do_swap_page(vmf);        /* 换出过：从 swap 换回来 */
+    if (pte_write(vmf->orig_pte) == 0 && vmf->flags & FAULT_FLAG_WRITE)
+        return do_wp_page(vmf);          /* COW：复制一份再放开写 */
+    return 0;
+}
+匿名页那条更直接：do_anonymous_page() 分配一个清零页（或直接把零页只读映射进去），填 PTE，返回。这就是"malloc 立刻可用、却几乎不占内存"的原因——分配的是地址，不是页。
+4.3　一次缺页不止给一页
+真按 4 KB 一页地缺，读一个 1 GB 文件要 26 万次异常，光异常开销就吃掉大半带宽。内核用两种办法把粒度放大：
+fault-around：文件页缺页时顺带把周围一片 PTE 都填上（默认 64 KB，fault_around_bytes），只做一次 page cache 查找。
+预读：块层之上按访问模式自适应地把后面的页提前读进 page cache，顺序读时窗口能涨到几百 KB。
+透明大页：匿名段按 2 MB 分配，一次缺页覆盖 512 个 4 KB 页，同时把页表压掉一层；代价是内部碎片和偶发的分配延迟。
+所以在 vmstat 里看到的 pgfault 远小于"访问的页数"，这不是统计错误。
+5　不够用了拿谁开刀
+5.1　回收的两条腿
+物理页不够时，回收器只能对两类页下手：
+表6　两类页的回收方式
+页的类型	手段	代价
+文件页（page cache）	干净页直接丢，脏页先回写再丢	下次访问要重新读盘
+匿名页（堆、栈）	写进 swap，PTE 换成 swap 条目	换出要 I/O；swap 满就只能 OOM
+两条腿的差别决定了系统的手感：有 swap 时是"变慢"，没 swap 时是"杀进程"。容器里通常不配 swap，所以内存一超就是 OOMKilled。
+5.2　LRU 是两条链，不是一条
+每个内存节点（NUMA node）和每个 cgroup 各维护 active 与 inactive 两条 LRU 链。页刚分配进 inactive 尾部，被第二次访问（PTE 的 A 位被硬件置上）后晋升到 active。回收从 inactive 头部开始扫描，所以只被访问过一次的页最先被赶走——这就是二次机会。
+两个工程细节值得知道：A 位由硬件置位、内核只能清，扫描时读出再清零，"这一轮有没有被访问"就有了答案；页被赶走后立刻又被访问，内核会记一次 refault，若频繁发生，说明工作集比可用内存大，回收只是在制造抖动。
+5.3　水位线与两种回收者
+min  ──  low  ──  high          （pages_free 越高越好）
+空闲页跌破 low：唤醒后台线程 kswapd 慢慢回收，应用基本无感。
+跌破 min：进入直接回收，申请内存的进程自己被卡住去回收，表现为突然卡住几百毫秒。
+回到 high 才停手，避免来回抖动。
+排查"系统莫名卡顿"时，/proc/vmstat 里的 allocstall 比内存占用百分比有用得多。
+5.4　overcommit 与 OOM
+mmap 成功不代表物理内存存在，所以内核要决定允不允许超额承诺：
+表7　overcommit 的三种策略
+`vm.overcommit_memory`	含义
+0	启发式：明显离谱的申请拒绝，其余放行（默认）
+1	总是允许，等着 OOM
+2	严格按 CommitLimit（swap + 物理 × ratio）算，超额就 ENOMEM
+真的没内存可回收时，oom_killer 按 oom_score（大致是 RSS + swap + 页表开销，可被 oom_score_adj 调整）挑一个进程杀掉。它杀的是"占得多"的，不是"错得大"的，这是容器环境里最常被抱怨的一点。
+
