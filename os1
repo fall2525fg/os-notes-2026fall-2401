@@ -1,0 +1,197 @@
+目标 O1：深入理解 OS kernel 进程管理的原理与实现
+课程：2026 fall · 数据科学2401 · 操作系统　｜　对应目标：O1
+写法：不按教材章节顺序铺开，抓住一个问题——内核手上只有三样东西描述"一个正在跑的执行流"
+这份笔记用 xv6 作最小实现参照、Linux 作工业级参照，代码只留骨架。三件套立起来之后，fork、execve、exit、wait 都只是在动这三样东西，源码里几 KB 的 task_struct 才不至于把人淹掉。
+1　先立骨架：内核眼里的进程 = 三件套
+内核没有"进程"这个对象，只有一组用来描述一次执行的数据。压缩到最少，是三样。
+表1　进程管理三件套与实现对照
+件套	作用	xv6	Linux
+登记表	内核怎么找到它、它叫什么	struct proc proc[NPROC]	struct task_struct + PID 哈希表
+现场	被打断后从哪儿接着跑	struct context（callee-saved 寄存器）	thread_struct + 内核栈里的 pt_regs
+地盘	它能看见哪些地址	pagetable_t	mm_struct + VMA 树 + 页表（pgd）
+这张表可以先记住。下面四节分别展开：第 2 节讲登记表，第 3 节讲现场，第 4 节讲地盘，第 5 节把四类生命周期操作按这张表拆一遍。
+2　登记：内核怎么"记住"一个进程
+2.1　PCB 其实只回答四个问题
+教科书列了六类字段，压缩一下就是四问：
+表2　PCB 的四类字段
+要回答的问题	关键字段
+我是谁	pid / tgid、父进程指针、cred（uid、capabilities）
+我什么状态	state、exit_state、待处理信号
+我的东西在哪	mm、files、fs、nsproxy
+我该跑多久、跑过多久	prio、se.vruntime、utime / stime
+Linux 的 task_struct（include/linux/sched.h）之所以巨大，是因为它把线程也塞进来了：线程与进程共用一个结构，靠 tgid 区分线程组，靠 clone 标志决定哪些指针共享。换句话说，内核里没有"进程"和"线程"两个类型，只有一个任务类型，共享得多叫线程，共享得少叫进程。
+2.2　从 CPU 找到"当前进程"
+调度器每时每刻都要回答"现在跑的是谁"，这个操作必须极快，所以它不查表，而是每个 CPU 存一个指针：
+/* Linux x86-64：thread_info 早已内嵌进 task_struct，
+   current 直接读 per-CPU 变量，不做任何算术 */
+static __always_inline struct task_struct *get_current(void)
+{
+    return this_cpu_read_stable(current_task);
+}
+#define current get_current()
+xv6 思路完全一样，只是更土——每个 CPU 结构体里放一个 proc *：
+struct cpu *c = mycpu();     /* 关中断后读 tp 寄存器，得到 &cpus[cpuid] */
+struct proc *p = c->proc;    /* 这就是"当前进程" */
+这里有一段值得知道的历史。早期 Linux 把 thread_info 放在内核栈底部，current 靠 rsp & ~(THREAD_SIZE-1) 算出来；代价是内核栈一旦溢出，就会静默踩坏 thread_info。后来改成"放进 task_struct + per-CPU 指针"，栈溢出只是溢出，不会再毁掉关键的元数据。
+2.3　PID 是编号，不是地址
+task_struct 里存的不是整数，而是 struct pid *，真正的数字要 pid_nr() 换算。原因有两个：
+命名空间：同一个任务在容器内外可以有不同 PID，一个 struct pid 上挂多个 upid。
+可复用：PID 会回绕（上限见 /proc/sys/kernel/pid_max），进程退出后号会被别人拿走。
+所以任何"用 PID 当唯一身份证"的设计都是错的。这正是 pidfd_open() 被引入的理由：拿一个文件描述符绑住那个任务本身，而不是绑住那个可能被别人继承的号码。
+3　现场：一次切换到底保存了什么
+3.1　现场分两层
+表3　两层上下文
+层次	存在哪	谁保存	内容
+用户态现场	内核栈上的 pt_regs	硬件 + 陷入代码	rip、rsp、rax、rflags、cs/ss 等
+内核态现场	thread_struct	switch_to	被调用者保存寄存器、rsp、FPU / TLS 状态
+分层的理由很实在：从用户态进内核时，硬件只按约定压一小部分寄存器，剩下的由 PUSH_AND_CLEAR_REGS 补齐；而内核态里的函数调用遵循 ABI，调用者保存的寄存器早就被编译器存过了，switch_to 只需要管 callee-saved。这就是为什么一次上下文切换的汇编能短到只有八行。
+3.2　切换的核心就八行汇编
+/* arch/x86/entry/entry_64.S，语义等价，偏移由 asm-offsets 生成 */
+__switch_to_asm:
+    pushq %rbp
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq  %rsp, TASK_thread_sp(%rdi)   /* prev->thread.sp = 当前栈顶 */
+    movq  TASK_thread_sp(%rsi), %rsp   /* 换到 next 的内核栈 */
+    popq  %r15
+    /* ... 依次弹出 r14 r13 r12 rbx rbp ... */
+    ret                                /* 弹出 next 上次 ret 的返回地址 */
+最后那条 ret 是关键：它回到的不是"函数开头"，而是 next 上次执行 __switch_to_asm 时留下的返回地址。所以从 next 的视角看，switch_to 像是刚刚返回——进程"被挂起又复活"在机器层面就是这么实现的，不需要任何"恢复现场"的特殊机制。
+3.3　为什么必须换栈
+内核栈里躺着这个任务的 pt_regs、局部变量和调用链。只换寄存器不换 rsp，两个任务会往同一块栈上写，必然互毁。这也是"内核栈本身就是上下文的一部分"这句话的实际含义。
+3.4　切换成本来自哪里
+一次切换的开销可以拆成三段：
+寄存器保存/恢复（几十 ns）  +  换栈  +  换页表（写 CR3 → TLB 失效）
+第三项才是大头。现代 CPU 用 PCID 给 TLB 项打标签，避免每次换页表都全局刷 TLB；同属一个线程组时（共享 mm），switch_mm 还能直接跳过。这也解释了线程切换为什么比进程切换便宜。
+4　地盘：地址空间怎么跟着进程走
+4.1　描述比内容重要
+mm_struct 存的是"地盘的目录"：pgd 指针、代码 / 数据 / 堆 / 栈的起止、mmap 红黑树、map_count、rss_stat。真正的内容在页框里。这个分离是后面一切优化的前提——目录可以复制，书不必复印。
+4.2　fork 复制的是"目录"，不是"书"
+/* kernel/fork.c（简化） */
+static int copy_mm(u64 clone_flags, struct task_struct *tsk)
+{
+    if (clone_flags & CLONE_VM) {          /* 线程：直接共用 */
+        tsk->mm = current->mm;
+        atomic_inc(&tsk->mm->mm_users);
+        return 0;
+    }
+    mm = dup_mm(tsk, current->mm);         /* 进程：复制 mm_struct */
+    /* ... */
+    return 0;
+}
+dup_mmap() 逐段复制 VMA，copy_page_range() 建页表：私有可写页一律去掉 PTE_W，父子指向同一物理页，页的引用计数加一。谁先写，谁触发 do_wp_page() → wp_page_copy() 拿到新页、拷内容、改回可写。这就是写时复制。
+有个容易忽略的细节：如果页的引用计数已经是 1（只有自己在用），内核会"偷懒"直接把页标成可写，一次拷贝都不做。所以 COW 的成本只在真正共享的那些页上发生。
+4.3　一个能数出来的 COW 实验
+别用 VmRSS 验证 COW：fork 之后子进程的 RSS 把共享页也照单全收，看起来就像完整复制了。真正的证据是缺页次数。
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <sys/wait.h>
+#include <sys/resource.h>
+
+static long minflt(void)                  /* 本进程累计的次要缺页次数 */
+{
+    struct rusage u;
+    getrusage(RUSAGE_SELF, &u);
+    return u.ru_minflt;
+}
+
+int main(void)
+{
+    size_t n = 64u << 20;                     /* 64 MB = 16384 个 4 KB 页 */
+    volatile char *p = malloc(n);
+    for (size_t i = 0; i < n; i += 4096) p[i] = 'A';
+    printf("parent, after touching 64MB: minflt=%ld\n", minflt());
+    fflush(stdout);                           /* 子进程会继承缓冲区，先刷掉 */
+
+    if (fork() == 0) {
+        printf("child , right after fork   : minflt=%ld\n", minflt());
+        sleep(1);
+        volatile long s = 0;
+        for (size_t i = 0; i < n; i += 4096) s += p[i];      /* 只读：不该复制 */
+        printf("child , after reading 64MB : minflt=%ld\n", minflt());
+        fflush(stdout);
+        for (size_t i = 0; i < n; i += 4096) p[i] = 'B';     /* 每页写一次 */
+        printf("child , after writing 64MB : minflt=%ld\n", minflt());
+        fflush(stdout);
+        _exit(0);
+    }
+    wait(NULL);
+    return 0;
+}
+实测输出（Linux 6.x，gcc -O0）：
+parent, after touching 64MB: minflt=16630
+child , right after fork   : minflt=9
+child , after reading 64MB : minflt=27
+child , after writing 64MB : minflt=16415
+读 64 MB 只多了十几次缺页——读共享只读页根本不触发复制，几乎免费；写 64 MB 多了约 16384 次，正好等于页数。每一次写缺页，就是 do_wp_page() 悄悄拷了一页。
+顺带两个结论：RSS 统计的是"映射进来的物理页"，含共享页，所以它不等于独占内存，看真实分摊要用 /proc/<pid>/smaps_rollup 的 Pss；而如果 fork 之后立刻 execve，连建页表这笔账都省了——shell 跑每条外部命令用的正是这个模式。
+5　生命周期：四件事，各自动了三件套的哪一部分
+表4　四类生命周期操作
+动作	做什么	登记表	现场	地盘
+fork	造一个几乎一样的自己	新 task_struct、新 PID	复制 pt_regs，rax 置 0，rip 指向 ret_from_fork	复制 mm（COW），或共享
+execve	把自己换成另一个程序	基本不动（PID 不变）	重置用户态现场	全换：flush_old_exec() 丢掉旧 mm
+_exit	交出地盘，留下尸体	保留 task_struct	不再需要	释放 mm、files
+wait	收尸	释放 task_struct	—	—
+5.1　"创建"与"执行"分离，是一个设计选择
+fork 只复制、execve 只替换。两件事拆开，才有 shell 里"子进程先改重定向、再 exec"的写法；如果合成一个 spawn，就必须把所有配置塞进参数。代价是每次启动程序都要白跑一次 fork——所以 posix_spawn 和 vfork 才存在。
+5.2　一份代码串起四件事
+/* 最小 shell 骨架：fork → exec → wait，一次看全生命周期 */
+for (;;) {
+    char *argv[64];
+    if (!read_and_parse(argv)) break;          /* 读一行、切词 */
+
+    pid_t pid = fork();
+    if (pid == 0) {                            /* 子进程只剩一条路 */
+        execvp(argv[0], argv);
+        perror("execvp");
+        _exit(127);                            /* exec 失败必须自己死，别回循环 */
+    }
+    int st;
+    while (waitpid(pid, &st, 0) < 0)           /* 被信号打断就重试 */
+        if (errno != EINTR) break;
+    if (WIFEXITED(st))       printf("[exit %d]\n", WEXITSTATUS(st));
+    else if (WIFSIGNALED(st)) printf("[signal %d]\n", WTERMSIG(st));
+}
+5.3　僵尸只是"登记表没销号"
+do_exit() 里 exit_mm() 已经把地盘还了，所以僵尸几乎不占内存，只留着 task_struct 和退出码。父进程 wait 时内核遍历 children 找到 EXIT_ZOMBIE 的那个，release_task() 才真正释放。反过来，父进程先死，孩子被 init 或最近的 subreaper 收养（exit_notify() → find_new_reaper()）。
+一个常见坑：signal(SIGCHLD, SIG_IGN) 能让内核自动回收，但如果你还想拿退出码，就不能这么干——回收掉的东西再也要不回来。
+6　状态：Linux 为什么只有一个 TASK_RUNNING
+6.1　"就绪"和"运行"是同一件事
+教科书五状态图里，"就绪"和"运行"分开，因为要讲调度。但在实现里，两者的差别只是"在不在 CPU 上"，而这个差别每秒变几百次，没必要单独标记。所以 TASK_RUNNING 覆盖两种情况：正在跑，或者在运行队列里排队。
+真正的分界线是：在不在运行队列里。
+表5　常见状态与 ps 字母
+状态	ps 里	本质
+TASK_RUNNING	R	在运行队列上，随时可被选中
+TASK_INTERRUPTIBLE	S	不在队列，挂在等待队列，信号能叫醒
+TASK_UNINTERRUPTIBLE	D	同上，但信号叫不醒（等 I/O、等文件系统）
+EXIT_ZOMBIE	Z	已退出，等父进程收尸
+__TASK_STOPPED	T	被 SIGSTOP 或调试器按下暂停
+6.2　睡眠的三步，一步都不能少
+从运行队列摘下  →  挂到等待队列  →  schedule()
+少了"挂到等待队列"，唤醒者根本不知道要叫谁，任务就永久睡死；少了"从队列摘下"，它会一边睡一边被调度。这两条错误在驱动代码里都真实发生过。
+6.3　丢失唤醒是怎么写出来的
+/* 反例：检查与置状态之间有窗口 */
+if (!cond) {                                  /* ← 此时另一个 CPU 让 cond 变真 */
+    set_current_state(TASK_UNINTERRUPTIBLE);  /*   再把自己置为睡眠 */
+    schedule();                               /*   已经没人会来 wake 了 */
+}
+正确写法是先入队、再检查条件，让"条件变真"和"检查条件"被同一段临界区包住：
+DEFINE_WAIT(wait);
+for (;;) {
+    prepare_to_wait(&wq, &wait, TASK_INTERRUPTIBLE);  /* 1. 先挂进等待队列 */
+    if (cond)                                          /* 2. 再检查条件 */
+        break;
+    if (signal_pending(current)) { /* 处理信号 */ break; }
+    schedule();                                        /* 3. 真睡 */
+}
+finish_wait(&wq, &wait);
+
+/* 唤醒侧：改条件 → wake_up() → 遍历等待队列把任务重新扔回运行队列 */
+cond = true;
+wake_up(&wq);
+内核把它封成了 wait_event_interruptible(wq, cond) 之类的宏，读源码时看到的 ___wait_event 就是这个循环。规则也很硬：持自旋锁、在中断上下文里，绝对不能睡眠——因为那两条路径上没有"合法的下一个任务"可切。
+
